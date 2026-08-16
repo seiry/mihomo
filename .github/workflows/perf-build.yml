@@ -17,7 +17,7 @@ on:
 
 jobs:
   build:
-    name: Build ${{ matrix.goos }}-${{ matrix.goarch }}
+    name: Build ${{ matrix.output_name }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -27,18 +27,12 @@ jobs:
             goarch: arm64
             tags: "with_gvisor"
             output_name: "mihomo-linux-arm64"
+            desc: "Xiaomi AX3000T (MT7981B / ARM64)"
           - goos: linux
             goarch: amd64
             tags: "with_gvisor"
             output_name: "mihomo-linux-amd64"
-          - goos: darwin
-            goarch: arm64
-            tags: "with_gvisor"
-            output_name: "mihomo-darwin-arm64"
-          - goos: windows
-            goarch: amd64
-            tags: "with_gvisor"
-            output_name: "mihomo-windows-amd64.exe"
+            desc: "N5105 Soft Router (x86_64)"
 
     steps:
       - name: Checkout repository
@@ -62,17 +56,14 @@ jobs:
           BUILD_TIME=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
           GIT_COMMIT=$(git rev-parse --short HEAD)
           
+          echo "Building ${{ matrix.output_name }} for ${{ matrix.desc }}..."
           go build -v -trimpath \
             -tags "${{ matrix.tags }}" \
             -ldflags "-s -w -X 'github.com/metacubex/mihomo/constant.Version=perf-masque-${GIT_COMMIT}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILD_TIME}'" \
             -o "dist/${{ matrix.output_name }}" .
           
           cd dist
-          if [ "${{ matrix.goos }}" = "windows" ]; then
-            zip "${{ matrix.output_name }}.zip" "${{ matrix.output_name }}"
-          else
-            gzip -c "${{ matrix.output_name }}" > "${{ matrix.output_name }}.gz"
-          fi
+          gzip -c "${{ matrix.output_name }}" > "${{ matrix.output_name }}.gz"
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
