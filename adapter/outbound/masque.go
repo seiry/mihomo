@@ -63,6 +63,7 @@ type MasqueOption struct {
 	SNI              string `proxy:"sni,omitempty"`
 	MTU              int    `proxy:"mtu,omitempty"`
 	UDP              bool   `proxy:"udp,omitempty"`
+	Workers          int    `proxy:"workers,omitempty"`
 	HandshakeTimeout int    `proxy:"handshake-timeout,omitempty"`
 	SkipCertVerify   bool   `proxy:"skip-cert-verify,omitempty"`
 	NameCertVerify   string `proxy:"name-cert-verify,omitempty"` // placeholder; MASQUE does not verify certificate names
@@ -109,6 +110,9 @@ func (option MasqueOption) Prefixes() ([]netip.Prefix, error) {
 func NewMasque(option MasqueOption) (*Masque, error) {
 	if option.HandshakeTimeout < 0 {
 		return nil, errors.New("masque handshake timeout must be non-negative")
+	}
+	if option.IPStack.Mode == "" || option.IPStack.Mode == ipStackAuto {
+		option.IPStack.Mode = ipStackMips
 	}
 	option.IPStack.normalize()
 	if err := option.IPStack.validate(); err != nil {
@@ -208,9 +212,15 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 	}
 
 	outbound.quicConfig = &quic.Config{
-		EnableDatagrams:   true,
-		InitialPacketSize: 1242,
-		KeepAlivePeriod:   30 * time.Second,
+		EnableDatagrams:                true,
+		InitialPacketSize:              1242,
+		KeepAlivePeriod:                30 * time.Second,
+		InitialStreamReceiveWindow:     4 * 1024 * 1024,
+		MaxStreamReceiveWindow:         16 * 1024 * 1024,
+		InitialConnectionReceiveWindow: 8 * 1024 * 1024,
+		MaxConnectionReceiveWindow:     32 * 1024 * 1024,
+		MaxIncomingStreams:             1000,
+		MaxIncomingUniStreams:          1000,
 	}
 
 	outbound.option = option
@@ -374,35 +384,97 @@ func (w *Masque) startLocked(ctx context.Context) error {
 		}
 	})
 
+	workers := w.option.Workers
+	if workers <= 0 {
+		workers = 4
+	}
+
+	batchSize := w.tunDevice.BatchSize()
+	if batchSize <= 0 {
+		batchSize = 32
+	}
+
+	// Uplink Workers: Parallel packet processing and sending
+	uplinkQueue := make(chan []byte, batchSize*workers*2)
+
+	for wId := 0; wId < workers; wId++ {
+		go func(workerID int) {
+			defer runCancel()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case pkt, ok := <-uplinkQueue:
+					if !ok {
+						return
+					}
+					icmp, err := ipConn.WritePacket(pkt)
+					pool.Put(pkt)
+					if err != nil {
+						if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
+							log.Errorln("[Masque](%s) connection closed while writing to IP connection: %v", w.name, err)
+							return
+						}
+						log.Warnln("[Masque](%s) error writing to IP connection: %v, continuing...", w.name, err)
+						continue
+					}
+					if len(icmp) > 0 {
+						if _, err := w.tunDevice.Write([][]byte{icmp}, 0); err != nil {
+							log.Warnln("[Masque](%s) error writing ICMP to TUN device: %v, continuing...", w.name, err)
+						}
+					}
+				}
+			}
+		}(wId)
+	}
+
+	// Uplink Reader: Batch-reads from tunDevice and dispatches to workers
 	go func() {
 		defer runCancel()
-		buf := pool.Get(pool.UDPBufferSize)
-		defer pool.Put(buf)
-		bufs := [][]byte{buf}
-		sizes := []int{0}
+		defer close(uplinkQueue)
+
+		batchBuffers := make([][]byte, batchSize)
+		for i := 0; i < batchSize; i++ {
+			batchBuffers[i] = pool.Get(pool.UDPBufferSize)
+		}
+		defer func() {
+			for i := 0; i < batchSize; i++ {
+				pool.Put(batchBuffers[i])
+			}
+		}()
+
+		sizes := make([]int, batchSize)
+
 		for runCtx.Err() == nil {
-			_, err := w.tunDevice.Read(bufs, sizes, 0)
+			n, err := w.tunDevice.Read(batchBuffers, sizes, 0)
 			if err != nil {
 				log.Errorln("[Masque](%s) error reading from TUN device: %v", w.name, err)
 				return
 			}
-			icmp, err := ipConn.WritePacket(buf[:sizes[0]])
-			if err != nil {
-				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
-					log.Errorln("[Masque](%s) connection closed while writing to IP connection: %v", w.name, err)
-					return
-				}
-				log.Warnln("[Masque](%s) error writing to IP connection: %v, continuing...", w.name, err)
+			if n <= 0 {
 				continue
 			}
 
-			if len(icmp) > 0 {
-				if _, err := w.tunDevice.Write([][]byte{icmp}, 0); err != nil {
-					log.Warnln("[Masque](%s) error writing ICMP to TUN device: %v, continuing...", w.name, err)
+			for i := 0; i < n; i++ {
+				pktSize := sizes[i]
+				if pktSize <= 0 {
+					continue
+				}
+				workBuf := pool.Get(pktSize)
+				copy(workBuf, batchBuffers[i][:pktSize])
+
+				select {
+				case uplinkQueue <- workBuf:
+				case <-runCtx.Done():
+					pool.Put(workBuf)
+					return
 				}
 			}
 		}
 	}()
+
+	// Downlink: Read from ipConn and batch write to tunDevice via pipeline
+	packetQueue := make(chan []byte, batchSize*8)
 
 	go func() {
 		defer runCancel()
@@ -410,15 +482,51 @@ func (w *Masque) startLocked(ctx context.Context) error {
 			buf, err := ipConn.ReadPacket()
 			if err != nil {
 				if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) {
-					log.Errorln("[Masque](%s) connection closed while writing to IP connection: %v", w.name, err)
+					log.Errorln("[Masque](%s) connection closed while reading from IP connection: %v", w.name, err)
 					return
 				}
 				log.Warnln("[Masque](%s) error reading from IP connection: %v, continuing...", w.name, err)
 				continue
 			}
-			if _, err := w.tunDevice.Write([][]byte{buf}, 0); err != nil {
-				log.Errorln("[Masque](%s) error writing to TUN device: %v", w.name, err)
+
+			select {
+			case packetQueue <- buf:
+			case <-runCtx.Done():
 				return
+			}
+		}
+	}()
+
+	go func() {
+		defer runCancel()
+		batch := make([][]byte, 0, batchSize)
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case pkt, ok := <-packetQueue:
+				if !ok {
+					return
+				}
+				batch = append(batch[:0], pkt)
+
+			drainLoop:
+				for len(batch) < batchSize {
+					select {
+					case nextPkt, ok := <-packetQueue:
+						if !ok {
+							break drainLoop
+						}
+						batch = append(batch, nextPkt)
+					default:
+						break drainLoop
+					}
+				}
+
+				if _, err := w.tunDevice.Write(batch, 0); err != nil {
+					log.Errorln("[Masque](%s) error writing to TUN device: %v", w.name, err)
+					return
+				}
 			}
 		}
 	}()

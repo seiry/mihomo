@@ -1,0 +1,75 @@
+name: Build Mihomo (Perf Test)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "perf/**"
+    paths:
+      - "adapter/**"
+      - "transport/**"
+      - "component/**"
+      - "constant/**"
+      - "tunnel/**"
+      - "main.go"
+      - "go.mod"
+      - ".github/workflows/perf-build.yml"
+
+jobs:
+  build:
+    name: Build ${{ matrix.output_name }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: arm64
+            tags: "with_gvisor"
+            output_name: "mihomo-linux-arm64"
+            desc: "Xiaomi AX3000T (MT7981B / ARM64)"
+          - goos: linux
+            goarch: amd64
+            tags: "with_gvisor"
+            output_name: "mihomo-linux-amd64"
+            desc: "N5105 Soft Router (x86_64)"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+          cache: true
+
+      - name: Build Binary
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: 0
+        run: |
+          mkdir -p dist
+          BUILD_TIME=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
+          GIT_COMMIT=$(git rev-parse --short HEAD)
+
+          echo "Building ${{ matrix.output_name }} for ${{ matrix.desc }}..."
+          go build -v -trimpath \
+            -tags "${{ matrix.tags }}" \
+            -ldflags "-s -w -X 'github.com/metacubex/mihomo/constant.Version=perf-masque-${GIT_COMMIT}' -X 'github.com/metacubex/mihomo/constant.BuildTime=${BUILD_TIME}'" \
+            -o "dist/${{ matrix.output_name }}" .
+
+          cd dist
+          gzip -c "${{ matrix.output_name }}" > "${{ matrix.output_name }}.gz"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.output_name }}
+          path: |
+            dist/${{ matrix.output_name }}*
+          if-no-files-found: error
+          retention-days: 7
