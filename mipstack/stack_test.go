@@ -1,0 +1,1751 @@
+package mipstack
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"net"
+	"net/netip"
+	"os"
+	"syscall"
+	"testing"
+	"time"
+)
+
+var _ func(*Stack, context.Context, string, netip.AddrPort, netip.AddrPort) (net.Conn, error) = (*Stack).DialTCP
+var _ func(*Stack, context.Context, string, netip.AddrPort, netip.AddrPort) (net.Conn, error) = (*Stack).DialUDP
+var _ func(*Stack, context.Context, string, netip.Addr, netip.Addr) (net.Conn, error) = (*Stack).DialIP
+var _ func(*Stack, context.Context, string, netip.AddrPort) (*TCPListener, error) = (*Stack).ListenTCP
+var _ func(*Stack, context.Context, string, netip.AddrPort) (net.PacketConn, error) = (*Stack).ListenUDP
+var _ func(*ListenConfig, context.Context, *Stack, string, netip.AddrPort) (*TCPListener, error) = (*ListenConfig).ListenTCP
+var _ func(*ListenConfig, context.Context, *Stack, string, netip.AddrPort) (net.PacketConn, error) = (*ListenConfig).ListenUDP
+
+func TestStackReadCompletedPacketWinsCloseRace(t *testing.T) {
+	local := netip.MustParseAddr("192.0.2.249")
+	stack, err := New(Config{LocalAddresses: []netip.Prefix{netip.PrefixFrom(local, 32)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = stack.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	packet := buildIPPacket(local, netip.MustParseAddr("192.0.2.248"), 99, []byte("completed"), 0, true)
+	slot, ok := stack.outbound.tryReserve()
+	if !ok || !stack.outbound.enqueueReservedPacket(slot, packet, false) {
+		t.Fatal("failed to enqueue test packet")
+	}
+	// Fill the semaphore with a duplicate token so release blocks after it has
+	// copied the packet and cleared slot ownership. This exposes the otherwise
+	// very narrow interval in which Close races a completed device read.
+	stack.outbound.free <- slot
+	buffer := make([]byte, len(packet))
+	sizes := make([]int, 1)
+	type readResult struct {
+		count int
+		err   error
+	}
+	done := make(chan readResult, 1)
+	go func() {
+		count, readErr := stack.Read([][]byte{buffer}, sizes, 0)
+		done <- readResult{count: count, err: readErr}
+	}()
+	waitFor(t, time.Second, func() bool { return stack.outbound.slots[slot].Load()&1 == 0 })
+	if err = stack.Close(); err != nil {
+		t.Fatal(err)
+	}
+	<-stack.outbound.free
+	select {
+	case result := <-done:
+		if result.count != 1 || result.err != nil {
+			t.Fatalf("completed Read = %d, %v, want 1, nil", result.count, result.err)
+		}
+		if sizes[0] != len(packet) || !bytes.Equal(buffer, packet) {
+			t.Fatalf("completed Read payload = %d bytes, equal %t", sizes[0], bytes.Equal(buffer, packet))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("completed Read remained blocked")
+	}
+}
+
+func TestSocketMessagePeekTruncationAndErrorQueue(t *testing.T) {
+	local := netip.MustParseAddr("192.0.2.226")
+	remote := netip.MustParseAddrPort("198.51.100.226:5353")
+	reporter := netip.MustParseAddr("198.51.100.1")
+	stack, err := New(Config{LocalAddresses: []netip.Prefix{netip.PrefixFrom(local, 32)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = stack.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer stack.Close()
+	packetConnection, err := stack.ListenUDP(context.Background(), "udp4", netip.AddrPortFrom(local, 5300))
+	if err != nil {
+		t.Fatal(err)
+	}
+	connection := packetConnection.(*UDPConn)
+	defer connection.Close()
+
+	payload := []byte("ordinary-datagram")
+	if err = writeTestPacket(stack, buildTestUDP(remote.Addr(), local, remote.Port(), 5300, payload)); err != nil {
+		t.Fatal(err)
+	}
+	peekBuffer := make([]byte, 4)
+	peek := []SocketMessage{{Buffers: [][]byte{peekBuffer}, OOB: make([]byte, 128)}}
+	if count, readErr := connection.ReadBatch(peek, MessageFlagPeek|MessageFlagTruncated); readErr != nil || count != 1 || peek[0].N != len(payload) || peek[0].Flags != MessageFlagTruncated || !bytes.Equal(peekBuffer, payload[:len(peekBuffer)]) {
+		t.Fatalf("peeked truncated datagram = count %d message %+v payload %q, %v", count, peek[0], peekBuffer, readErr)
+	}
+	ordinary := make([]byte, len(payload))
+	if count, readErr := connection.ReadBatch([]SocketMessage{{Buffers: [][]byte{ordinary}}}, 0); readErr != nil || count != 1 || !bytes.Equal(ordinary, payload) {
+		t.Fatalf("read after peek = count %d payload %q, %v", count, ordinary, readErr)
+	}
+
+	quotedPayload := []byte("quoted-udp-payload")
+	quotedPacket := buildTestUDP(local, remote.Addr(), 5300, remote.Port(), quotedPayload)
+	quoted, ok := parseIPPacket(quotedPacket)
+	if !ok {
+		t.Fatal("failed to parse quoted UDP packet")
+	}
+	networkError := ICMPError{
+		Reporter: reporter, Type: 3, Code: 3,
+		QuotedSource: local, QuotedTarget: remote.Addr(), QuotedProtocol: ProtocolUDP,
+		QuotedPacket: quotedPacket, QuotedPayload: quoted.payload,
+	}
+	if err = connection.SetReceiveErrors(true); err != nil {
+		t.Fatal(err)
+	}
+	connection.deliverError(remote, networkError)
+	invalid := []SocketMessage{{OOB: make([]byte, 128)}}
+	if count, readErr := connection.ReadBatch(invalid, MessageFlagErrorQueue); count != 0 || !errors.Is(readErr, syscall.EINVAL) {
+		t.Fatalf("invalid error-queue read = %d, %v", count, readErr)
+	}
+	if info := connection.Info(); info.ErrorQueueEntries != 1 {
+		t.Fatalf("invalid error-queue read consumed entry: %+v", info)
+	}
+	if err = connection.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	shortPayload := make([]byte, 3)
+	shortControl := make([]byte, 8)
+	short := []SocketMessage{{Buffers: [][]byte{shortPayload}, OOB: shortControl}}
+	if count, readErr := connection.ReadBatch(short, MessageFlagErrorQueue|MessageFlagPeek); readErr != nil || count != 1 || short[0].N != len(shortPayload) ||
+		short[0].NN != len(shortControl) || short[0].Flags != MessageFlagErrorQueue|MessageFlagTruncated|MessageFlagControlTruncated || !bytes.Equal(shortPayload, quotedPayload[:len(shortPayload)]) {
+		t.Fatalf("short peek error-queue read = %d message %+v payload %q, %v", count, short[0], shortPayload, readErr)
+	}
+	if count, readErr := connection.ReadBatch([]SocketMessage{{Buffers: [][]byte{make([]byte, 1)}}}, MessageFlagErrorQueue); count != 0 || !errors.Is(readErr, syscall.EAGAIN) {
+		t.Fatalf("MSG_ERRQUEUE|MSG_PEEK did not consume = %d, %v", count, readErr)
+	}
+
+	connection.deliverError(remote, networkError)
+	fullPayload := make([]byte, 2)
+	fullControl := make([]byte, 128)
+	full := []SocketMessage{{Buffers: [][]byte{fullPayload}, OOB: fullControl}}
+	if count, readErr := connection.ReadBatch(full, MessageFlagErrorQueue|MessageFlagTruncated); readErr != nil || count != 1 || full[0].N != len(quotedPayload) ||
+		full[0].Flags != MessageFlagErrorQueue|MessageFlagTruncated || full[0].Addr.(*net.UDPAddr).AddrPort() != remote {
+		t.Fatalf("full-length error-queue read = %d message %+v, %v", count, full[0], readErr)
+	}
+	var control SocketErrorControlMessage
+	if parseErr := control.Parse(fullControl[:full[0].NN]); parseErr != nil || control.Errno != 111 || control.Origin != SocketErrorOriginICMP ||
+		control.Type != 3 || control.Code != 3 || control.Offender != reporter {
+		t.Fatalf("error-queue control = %+v, %v", control, parseErr)
+	}
+
+	if err = connection.SetReceiveErrors(false); err != nil {
+		t.Fatal(err)
+	}
+	if err = connection.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	connection.deliverError(remote, networkError)
+	if count, readErr := connection.ReadBatch([]SocketMessage{{Buffers: [][]byte{make([]byte, 1)}}}, MessageFlagPeek); count != 0 || readErr == nil {
+		t.Fatalf("ordinary MSG_PEEK pending error = %d, %v", count, readErr)
+	}
+	if info := connection.Info(); info.ErrorQueueEntries != 0 || info.ErrorQueueBytes != 0 {
+		t.Fatalf("ordinary MSG_PEEK retained pending error: %+v", info)
+	}
+	if count, readErr := connection.ReadBatch([]SocketMessage{{Buffers: [][]byte{make([]byte, 1)}}}, MessageFlagDontWait); count != 0 || !errors.Is(readErr, syscall.EAGAIN) {
+		t.Fatalf("read after pending error consumption = %d, %v", count, readErr)
+	}
+
+	ipConnection := newIPConn(stack, "ip4:99", 99, local, remote.Addr(), socketOptionSet{})
+	defer ipConnection.closeFromStack()
+	ipConnection.ipHeaderIncludedOnWrite.Store(true)
+	if err = ipConnection.SetReceiveErrors(true); err != nil {
+		t.Fatal(err)
+	}
+	rawPacket := buildIPPacket(local, remote.Addr(), 99, []byte("raw-quote"), 7, true)
+	raw, ok := parseIPPacket(rawPacket)
+	if !ok {
+		t.Fatal("failed to parse raw quoted packet")
+	}
+	ipConnection.deliverError(remote.Addr(), ICMPError{
+		Reporter: reporter, Type: 3, Code: 2,
+		QuotedSource: local, QuotedTarget: remote.Addr(), QuotedProtocol: 99,
+		QuotedPacket: rawPacket, QuotedPayload: raw.payload,
+	})
+	rawBuffer := make([]byte, len(rawPacket))
+	rawMessage := []SocketMessage{{Buffers: [][]byte{rawBuffer}, OOB: make([]byte, 128)}}
+	if count, readErr := ipConnection.ReadBatch(rawMessage, MessageFlagErrorQueue); readErr != nil || count != 1 || !bytes.Equal(rawBuffer, rawPacket) || rawMessage[0].Addr.String() != remote.Addr().String() {
+		t.Fatalf("header-included raw error queue = %d message %+v, %v", count, rawMessage[0], readErr)
+	}
+}
+
+// TestStackClosePreventsCacheRepopulation verifies that operations already
+// entering protocol code cannot recreate mutable caches after their cleaners
+// and owners have stopped.
+func TestStackClosePreventsCacheRepopulation(t *testing.T) {
+	local := netip.MustParseAddr("192.0.2.250")
+	remote := netip.MustParseAddr("198.51.100.250")
+	stack, err := New(Config{LocalAddresses: []netip.Prefix{netip.PrefixFrom(local, 32)}, MTU: 1400})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stack.pathMTU[remote] = pathMTUEntry{mtu: 1200, updated: time.Now()}
+	fragments := buildIPv4Fragments(remote, local, ProtocolUDP, make([]byte, 1600), 600, 1)
+	if len(fragments) < 2 {
+		t.Fatal("test datagram was not fragmented")
+	}
+	if packet, pending := stack.reassemblePacketStatus(fragments[0], time.Now(), false); packet != nil || !pending {
+		t.Fatalf("first fragment = %x, pending %v", packet, pending)
+	}
+	if err = stack.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stack.pathMTUMu.RLock()
+	pathMTUReleased := stack.pathMTU == nil
+	stack.pathMTUMu.RUnlock()
+	stack.fragmentMu.Lock()
+	fragmentsReleased := stack.fragments == nil && stack.fragmentBytes == 0
+	stack.fragmentMu.Unlock()
+	if !pathMTUReleased || !fragmentsReleased {
+		t.Fatalf("Close retained caches: path MTU released=%v, fragments released=%v", pathMTUReleased, fragmentsReleased)
+	}
+	if err = stack.ConfirmPathMTU(remote, 1200); !errors.Is(err, ErrClosed) {
+		t.Fatalf("ConfirmPathMTU after Close = %v", err)
+	}
+	if stack.observePathMTU(remote, 1000) || stack.confirmPathMTU(remote, 1200, nil) {
+		t.Fatal("internal PMTU update succeeded after Close")
+	}
+	if packet, pending := stack.reassemblePacketStatus(fragments[1], time.Now(), false); packet != nil || pending {
+		t.Fatalf("fragment after Close = %x, pending %v", packet, pending)
+	}
+	stack.pathMTUMu.RLock()
+	pathMTUReleased = stack.pathMTU == nil
+	stack.pathMTUMu.RUnlock()
+	stack.fragmentMu.Lock()
+	fragmentsReleased = stack.fragments == nil && stack.fragmentBytes == 0
+	stack.fragmentMu.Unlock()
+	if !pathMTUReleased || !fragmentsReleased {
+		t.Fatalf("post-Close operation rebuilt caches: path MTU released=%v, fragments released=%v", pathMTUReleased, fragmentsReleased)
+	}
+}
+
+func TestPacketQueueWaitDoesNotSerializeWriteDeadlines(t *testing.T) {
+	local := netip.MustParseAddr("192.0.2.1")
+	remote := netip.MustParseAddr("192.0.2.2")
+	stack, err := New(Config{LocalAddresses: []netip.Prefix{netip.PrefixFrom(local, 32)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = stack.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stack.Close() })
+	packet := buildIPPacket(local, remote, 99, []byte{1}, 0, true)
+	for index := 0; index < outboundPacketQueue; index++ {
+		if err = stack.writePacket(packet); err != nil {
+			t.Fatalf("fill packet %d: %v", index, err)
+		}
+
+	}
+	firstStarted := make(chan struct{})
+	firstDone := make(chan error, 1)
+	firstClosed := make(chan struct{})
+	go func() {
+		close(firstStarted)
+		writeErr := stack.writePacketUntil(packet, socketWriteState{closed: firstClosed})
+		firstDone <- writeErr
+	}()
+	<-firstStarted
+
+	deadline := time.Now().Add(25 * time.Millisecond)
+	var secondDeadline socketDeadline
+	secondDeadline.set(deadline)
+	startedAt := time.Now()
+	err = stack.writePacketUntil(packet, socketWriteState{deadline: &secondDeadline, closed: make(chan struct{})})
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("second queue write = %v, want deadline exceeded", err)
+	}
+	if elapsed := time.Since(startedAt); elapsed > 250*time.Millisecond {
+		t.Fatalf("second queue deadline was delayed by first writer: %v", elapsed)
+	}
+
+	buffer := make([]byte, 1500)
+	if _, err = stack.Read([][]byte{buffer}, make([]int, 1), 0); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err = <-firstDone:
+		if err != nil {
+			t.Fatalf("first queue write = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first queue write did not resume after dequeue")
+	}
+}
+
+func TestMonotonicStampRoundTripAndClamping(t *testing.T) {
+	epoch := time.Unix(100, 123)
+	value := epoch.Add(250*time.Millisecond + 456*time.Nanosecond)
+	stamp := monotonicStampAt(epoch, value)
+	if got := stamp.time(epoch); got != value {
+		t.Fatalf("monotonic timestamp round trip = %v, want %v", got, value)
+	}
+	if got := monotonicStampAt(epoch, epoch.Add(-time.Nanosecond)).time(epoch); got != epoch {
+		t.Fatalf("pre-epoch timestamp = %v, want %v", got, epoch)
+	}
+	if got := monotonicStampAt(epoch, time.Time{}); got != 0 {
+		t.Fatalf("zero timestamp encoding = %d, want 0", got)
+	}
+	if got := monotonicStamp(0).time(epoch); !got.IsZero() {
+		t.Fatalf("zero timestamp decoding = %v, want zero time", got)
+	}
+}
+
+func TestListenValidationPrecedesLifecycle(t *testing.T) {
+	stack, err := New(Config{LocalAddresses: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stack.Close()
+	if _, err = stack.ListenTCP(context.Background(), "udp", netip.AddrPort{}); err == nil {
+		t.Fatal("ListenTCP accepted an invalid network before Start")
+	} else {
+		var unknown net.UnknownNetworkError
+		if !errors.As(err, &unknown) {
+			t.Fatalf("invalid network error = %v, want net.UnknownNetworkError", err)
+		}
+	}
+	if _, err = stack.ListenUDP(context.Background(), "udp4", netip.AddrPortFrom(netip.IPv6Unspecified(), 0)); !errors.Is(err, syscall.EAFNOSUPPORT) {
+		t.Fatalf("mismatched listen family error = %v, want EAFNOSUPPORT", err)
+	}
+	if _, err = stack.ListenTCP(context.Background(), "tcp", netip.AddrPort{}); !errors.Is(err, ErrNotStarted) {
+		t.Fatalf("valid listen before Start error = %v, want ErrNotStarted", err)
+	}
+}
+
+func TestListenNetworkWildcardNormalization(t *testing.T) {
+	local4 := netip.MustParseAddr("192.0.2.10")
+	local6 := netip.MustParseAddr("2001:db8::10")
+	remote4 := netip.MustParseAddr("198.51.100.10")
+	remote6 := netip.MustParseAddr("2001:db8:1::10")
+	stack, err := New(Config{LocalAddresses: []netip.Prefix{
+		netip.PrefixFrom(local4, 32), netip.PrefixFrom(local6, 128),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = stack.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer stack.Close()
+	state := stack.network.Load()
+	for _, test := range []struct {
+		name    string
+		network string
+		address netip.Addr
+		want    netip.Addr
+		dual    bool
+	}{
+		{name: "generic empty", network: "tcp", want: netip.IPv6Unspecified(), dual: true},
+		{name: "generic IPv4 unspecified", network: "tcp", address: netip.IPv4Unspecified(), want: netip.IPv6Unspecified(), dual: true},
+		{name: "generic IPv6 unspecified", network: "tcp", address: netip.IPv6Unspecified(), want: netip.IPv6Unspecified(), dual: true},
+		{name: "IPv4 empty", network: "tcp4", want: netip.IPv4Unspecified()},
+		{name: "IPv6 empty", network: "tcp6", want: netip.IPv6Unspecified()},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			address, dual, listenErr := listenAddress(state, test.network, "tcp", test.address)
+			if listenErr != nil || address != test.want || dual != test.dual {
+				t.Fatalf("listenAddress(%q, %v) = %v, %v, %v; want %v, %v, nil", test.network, test.address, address, dual, listenErr, test.want, test.dual)
+			}
+		})
+	}
+
+	tcpListener, err := stack.ListenTCP(context.Background(), "tcp", netip.AddrPort{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpListener.Close()
+	tcpLocal := tcpListener.Addr().(*net.TCPAddr).AddrPort()
+	if !tcpLocal.Addr().Is6() || !tcpLocal.Addr().IsUnspecified() || !tcpListener.dual {
+		t.Fatalf("generic TCP wildcard = %v, dual = %v", tcpLocal, tcpListener.dual)
+	}
+	stack.mu.RLock()
+	passive := stack.tcpPassive.(*tcpPassiveState)
+	lookup4 := passive.listener(netip.AddrPortFrom(local4, tcpLocal.Port()), netip.AddrPort{})
+	lookup6 := passive.listener(netip.AddrPortFrom(local6, tcpLocal.Port()), netip.AddrPort{})
+	stack.mu.RUnlock()
+	if lookup4 != tcpListener || lookup6 != tcpListener {
+		t.Fatalf("dual TCP lookup = %p/%p, want %p", lookup4, lookup6, tcpListener)
+	}
+
+	udpConnection, err := stack.ListenUDP(context.Background(), "udp", netip.AddrPortFrom(netip.Addr{}, 46000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConnection.Close()
+	udpLocal := udpConnection.LocalAddr().(*net.UDPAddr).AddrPort()
+	if udpLocal != netip.AddrPortFrom(netip.IPv6Unspecified(), 46000) || !udpConnection.(*UDPConn).dual {
+		t.Fatalf("generic UDP wildcard = %v, dual = %v", udpLocal, udpConnection.(*UDPConn).dual)
+	}
+	if err = writeTestPacket(stack, buildTestUDP(remote4, local4, 50000, 46000, []byte("v4"))); err != nil {
+		t.Fatal(err)
+	}
+	if err = writeTestPacket(stack, buildTestUDP(remote6, local6, 50001, 46000, []byte("v6"))); err != nil {
+		t.Fatal(err)
+	}
+	if err = udpConnection.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buffer := make([]byte, 8)
+	for _, expected := range []string{"v4", "v6"} {
+		n, _, readErr := udpConnection.ReadFrom(buffer)
+		if readErr != nil || string(buffer[:n]) != expected {
+			t.Fatalf("dual UDP read = %q, %v, want %q", buffer[:n], readErr, expected)
+		}
+	}
+
+	tcp6, err := stack.ListenTCP(context.Background(), "tcp6", netip.AddrPortFrom(netip.Addr{}, 46001))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcp6.Close()
+	if tcp6.dual || tcp6.Addr().(*net.TCPAddr).AddrPort() != netip.AddrPortFrom(netip.IPv6Unspecified(), 46001) {
+		t.Fatalf("tcp6 wildcard = %v, dual = %v", tcp6.Addr(), tcp6.dual)
+	}
+	udp4, err := stack.ListenUDP(context.Background(), "udp4", netip.AddrPortFrom(netip.Addr{}, 46002))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp4.Close()
+	if got := udp4.LocalAddr().(*net.UDPAddr).AddrPort(); got != netip.AddrPortFrom(netip.IPv4Unspecified(), 46002) {
+		t.Fatalf("udp4 empty-address wildcard = %v", got)
+	}
+	udp6, err := stack.ListenUDP(context.Background(), "udp6", netip.AddrPortFrom(netip.Addr{}, 46003))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp6.Close()
+	if got := udp6.LocalAddr().(*net.UDPAddr).AddrPort(); got != netip.AddrPortFrom(netip.IPv6Unspecified(), 46003) {
+		t.Fatalf("udp6 empty-address wildcard = %v", got)
+	}
+	if _, err = stack.ListenUDP(context.Background(), "tcp", netip.AddrPort{}); err == nil {
+		t.Fatal("ListenUDP accepted a TCP network")
+	} else {
+		var unknown net.UnknownNetworkError
+		if !errors.As(err, &unknown) {
+			t.Fatalf("unknown listen network error = %v", err)
+		}
+	}
+}
+
+// TestDialCrossFamilyUnspecifiedSource follows the net.Dialer distinction:
+// generic networks treat either unspecified family as automatic source
+// selection, while family-specific networks reject the mismatch.
+func TestDialCrossFamilyUnspecifiedSource(t *testing.T) {
+	link, stack := newTestStack(t, netip.MustParseAddr("192.0.2.11"), netip.MustParseAddr("198.51.100.11"))
+	defer stack.Close()
+	link.echoTCP = true
+	source := netip.AddrPortFrom(netip.IPv6Unspecified(), 0)
+	remoteTCP := netip.AddrPortFrom(link.remote, 8080)
+	connection, err := stack.DialTCP(context.Background(), "tcp", source, remoteTCP)
+	if err != nil {
+		t.Fatalf("generic DialTCP: %v", err)
+	}
+	connection.Close()
+	if _, err = stack.DialTCP(context.Background(), "tcp4", source, remoteTCP); err == nil {
+		t.Fatal("tcp4 accepted an IPv6 unspecified source")
+	} else {
+		var addressError *net.AddrError
+		if !errors.As(err, &addressError) {
+			t.Fatalf("tcp4 source-family error = %T %v", err, err)
+		}
+	}
+	remoteUDP := netip.AddrPortFrom(link.remote, 5353)
+	udpConnection, err := stack.DialUDP(context.Background(), "udp", source, remoteUDP)
+	if err != nil {
+		t.Fatalf("generic DialUDP: %v", err)
+	}
+	udpConnection.Close()
+	if _, err = stack.DialUDP(context.Background(), "udp4", source, remoteUDP); err == nil {
+		t.Fatal("udp4 accepted an IPv6 unspecified source")
+	} else {
+		var addressError *net.AddrError
+		if !errors.As(err, &addressError) {
+			t.Fatalf("udp4 source-family error = %T %v", err, err)
+		}
+	}
+	ipConnection, err := stack.DialIP(context.Background(), "ip:99", netip.IPv6Unspecified(), link.remote)
+	if err != nil {
+		t.Fatalf("generic DialIP: %v", err)
+	}
+	ipConnection.Close()
+	if _, err = stack.DialIP(context.Background(), "ip4:99", netip.IPv6Unspecified(), link.remote); err == nil {
+		t.Fatal("ip4 accepted an IPv6 unspecified source")
+	} else {
+		var addressError *net.AddrError
+		if !errors.As(err, &addressError) {
+			t.Fatalf("ip4 source-family error = %T %v", err, err)
+		}
+	}
+}
+
+// TestFullLoopbackQueueDoesNotBlock verifies the bounded overload path used
+// to avoid a sole loopback consumer waiting on its own full queue.
+func TestFullLoopbackQueueDoesNotBlock(t *testing.T) {
+	local := netip.MustParseAddr("192.0.2.12")
+	stack, err := New(Config{LocalAddresses: []netip.Prefix{netip.PrefixFrom(local, 32)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stack.Close()
+	fillTestPacketQueue(t, &stack.loopback, []byte{0})
+	packet := buildIPPacket(local, local, ProtocolUDP, make([]byte, udpHeaderSize), 1, false)
+	if err = stack.writePacket(packet); !errors.Is(err, ErrResourceLimit) {
+		t.Fatalf("writePacket to full loopback queue = %v, want ErrResourceLimit", err)
+	}
+	if err = stack.writePacketUntil(packet, socketWriteState{closed: make(chan struct{})}); !errors.Is(err, ErrResourceLimit) {
+		t.Fatalf("writePacketUntil to full loopback queue = %v, want ErrResourceLimit", err)
+	}
+}
+
+func TestPacketQueueTicketTracksDeviceDequeue(t *testing.T) {
+	local := netip.MustParseAddr("192.0.2.13")
+	remote := netip.MustParseAddr("192.0.2.14")
+	stack, err := New(Config{LocalAddresses: []netip.Prefix{netip.PrefixFrom(local, 32)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stack.Close()
+	if err = stack.Start(); err != nil {
+		t.Fatal(err)
+	}
+	packet := buildIPPacket(local, remote, ProtocolUDP, make([]byte, udpHeaderSize), 1, false)
+	queue, loopback := stack.outputQueue(packet)
+	if loopback {
+		t.Fatal("remote packet selected the loopback queue")
+	}
+	slot, reserved := queue.tryReserve()
+	if !reserved {
+		t.Fatal("packet queue slot was not available")
+	}
+	ticket := queue.enqueueReserved(slot, packet, false)
+	stack.recordOutput(false)
+	if !ticket.pendingIn(queue) {
+		t.Fatal("new packet queue ticket is not pending")
+	}
+	buffer := make([]byte, 1500)
+	if count, readErr := stack.Read([][]byte{buffer}, []int{0}, 0); readErr != nil || count != 1 {
+		t.Fatalf("device Read = %d, %v", count, readErr)
+	}
+	if ticket.pendingIn(queue) {
+		t.Fatal("packet queue ticket remained pending after device Read")
+	}
+}
+
+func TestPacketQueueTicketGenerationSurvivesSlotReuse(t *testing.T) {
+	var queue packetQueue
+	queue.initFIFO(1, time.Now())
+	firstSlot, reserved := queue.tryReserve()
+	if !reserved {
+		t.Fatal("first queue slot was not available")
+	}
+	first := queue.enqueueReserved(firstSlot, []byte{1}, false)
+	if !first.pendingIn(&queue) {
+		t.Fatal("first queue ticket was not pending")
+	}
+	entry := <-queue.packets
+	queue.release(entry)
+	if first.pendingIn(&queue) {
+		t.Fatal("consumed queue ticket remained pending")
+	}
+	secondSlot, reserved := queue.tryReserve()
+	if !reserved {
+		t.Fatal("reused queue slot was not available")
+	}
+	second := queue.enqueueReserved(secondSlot, []byte{2}, false)
+	if !second.pendingIn(&queue) {
+		t.Fatal("reused queue slot was not pending")
+	}
+	if first.pendingIn(&queue) || first.generation() == second.generation() {
+		t.Fatalf("slot reuse revived generation %d as %d", first.generation(), second.generation())
+	}
+	entry = <-queue.packets
+	queue.release(entry)
+	if second.pendingIn(&queue) {
+		t.Fatal("second queue ticket remained pending")
+	}
+}
+
+// TestPacketQueueTicketSelectsItsQueue verifies that compact tickets retain
+// outbound-versus-loopback identity without storing a queue pointer.
+func TestPacketQueueTicketSelectsItsQueue(t *testing.T) {
+	epoch := time.Now()
+	stack := &Stack{}
+	stack.outbound.initFIFO(1, epoch)
+	stack.loopback.initFIFO(1, epoch)
+	outboundSlot, outboundReserved := stack.outbound.tryReserve()
+	loopbackSlot, loopbackReserved := stack.loopback.tryReserve()
+	if !outboundReserved || !loopbackReserved {
+		t.Fatal("packet queue slots were not available")
+	}
+	outbound, _ := stack.outbound.enqueueReservedTCP(outboundSlot, []byte{1}, false, 1, false)
+	loopback, _ := stack.loopback.enqueueReservedTCP(loopbackSlot, []byte{2}, false, 1, true)
+	if outbound.loopback() || !loopback.loopback() || !outbound.pending(stack) || !loopback.pending(stack) {
+		t.Fatal("packet queue tickets did not retain their queue identity")
+	}
+	entry := <-stack.outbound.packets
+	stack.outbound.release(entry)
+	if outbound.pending(stack) || !loopback.pending(stack) {
+		t.Fatal("consuming outbound packet changed the wrong ticket")
+	}
+	entry = <-stack.loopback.packets
+	stack.loopback.release(entry)
+	if loopback.pending(stack) {
+		t.Fatal("loopback ticket remained pending after consumption")
+	}
+}
+
+func TestPacketQueueConcurrentWritersMakeBoundedProgress(t *testing.T) {
+	local := netip.MustParseAddr("192.0.2.15")
+	remote := netip.MustParseAddr("192.0.2.16")
+	stack, err := New(Config{LocalAddresses: []netip.Prefix{netip.PrefixFrom(local, 32)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stack.Close()
+	if err = stack.Start(); err != nil {
+		t.Fatal(err)
+	}
+	packet := buildIPPacket(local, remote, ProtocolUDP, make([]byte, udpHeaderSize), 1, false)
+	const writers = 1024
+	errorsCh := make(chan error, writers)
+	start := make(chan struct{})
+	for index := 0; index < writers; index++ {
+		go func() {
+			<-start
+			errorsCh <- stack.writePacket(packet)
+		}()
+	}
+	close(start)
+	buffer := make([]byte, 1500)
+	for received := 0; received < writers; {
+		count, readErr := stack.Read([][]byte{buffer}, []int{0}, 0)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		received += count
+	}
+	for index := 0; index < writers; index++ {
+		if writeErr := <-errorsCh; writeErr != nil {
+			t.Fatal(writeErr)
+		}
+	}
+	if stack.outbound.len() != 0 || len(stack.outbound.free) != cap(stack.outbound.free) {
+		t.Fatalf("queue did not release every slot: packets=%d free=%d", stack.outbound.len(), len(stack.outbound.free))
+	}
+}
+
+func TestTryWritePacketsCloseBeforeBatchPublication(t *testing.T) {
+	stack, err := New(Config{
+		LocalAddresses: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/24")},
+		MTU:            1400,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = stack.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	packets := [][]byte{
+		buildIPPacket(netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("198.51.100.1"), 253, []byte{1}, 1, true),
+		buildIPPacket(netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("198.51.100.1"), 253, []byte{2}, 2, true),
+	}
+	stack.outbound.batchMu.Lock()
+	writeResult := make(chan error, 1)
+	go func() { writeResult <- stack.tryWritePackets(packets) }()
+	wantFree := cap(stack.outbound.free) - len(packets)
+	waitFor(t, time.Second, func() bool { return len(stack.outbound.free) == wantFree })
+
+	closeResult := make(chan error, 1)
+	go func() { closeResult <- stack.Close() }()
+	select {
+	case <-stack.closeCh:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not publish stack closure")
+	}
+	stack.outbound.batchMu.Unlock()
+
+	if err = <-writeResult; !errors.Is(err, ErrClosed) {
+		t.Fatalf("tryWritePackets during Close = %v, want ErrClosed", err)
+	}
+	if err = <-closeResult; err != nil {
+		t.Fatal(err)
+	}
+	if got := stack.outbound.len(); got != 0 {
+		t.Fatalf("closed batch exposed %d packets", got)
+	}
+	if got, want := len(stack.outbound.free), cap(stack.outbound.free); got != want {
+		t.Fatalf("closed batch free slots = %d, want %d", got, want)
+	}
+}
+
+func TestDatagramQueueRetainsOnlySmallBacking(t *testing.T) {
+	var queue datagramQueue[int]
+	for value := 0; value < datagramQueueRetain; value++ {
+		queue.push(value)
+	}
+	for value := 0; value < datagramQueueRetain; value++ {
+		got, ok := queue.pop()
+		if !ok || got != value {
+			t.Fatalf("small queue pop = %d, %v, want %d, true", got, ok, value)
+		}
+	}
+	if queue.len() != 0 || cap(queue.values) == 0 || cap(queue.values) > datagramQueueRetain {
+		t.Fatalf("small drained queue = len %d cap %d", queue.len(), cap(queue.values))
+	}
+	for value := 0; value < datagramQueueRetain+1; value++ {
+		queue.push(value)
+	}
+	for value := 0; value < datagramQueueRetain+1; value++ {
+		got, ok := queue.pop()
+		if !ok || got != value {
+			t.Fatalf("large queue pop = %d, %v, want %d, true", got, ok, value)
+		}
+	}
+	if queue.values != nil || queue.head != 0 {
+		t.Fatalf("large drained queue retained len %d cap %d head %d", len(queue.values), cap(queue.values), queue.head)
+	}
+}
+
+func TestSocketDeadlineRefreshAndClear(t *testing.T) {
+	var deadline socketDeadline
+	initial := deadline.wait()
+	deadline.set(time.Now().Add(20 * time.Millisecond).Round(0))
+	deadline.set(time.Now().Add(time.Hour).Round(0))
+	if current := deadline.wait(); current != initial {
+		t.Fatal("live deadline update replaced the waiter channel")
+	}
+	wait := time.NewTimer(40 * time.Millisecond)
+	select {
+	case <-initial:
+		wait.Stop()
+		t.Fatal("superseded deadline closed the waiter channel")
+	case <-wait.C:
+	}
+	deadline.set(time.Time{})
+	if current := deadline.wait(); current != initial {
+		t.Fatal("clearing a live deadline replaced the waiter channel")
+	}
+	deadline.set(time.Now().Add(-time.Second))
+	select {
+	case <-initial:
+	default:
+		t.Fatal("expired deadline did not close the waiter channel")
+	}
+	deadline.set(time.Now().Add(time.Hour))
+	refreshed := deadline.wait()
+	if refreshed == initial {
+		t.Fatal("refreshing an expired deadline retained its closed channel")
+	}
+	select {
+	case <-refreshed:
+		t.Fatal("refreshed deadline channel is already closed")
+	default:
+	}
+	deadline.stop()
+	deadline.mu.Lock()
+	armed := deadline.timer != nil
+	deadline.mu.Unlock()
+	if armed {
+		t.Fatal("stopped deadline retained its timer")
+	}
+}
+
+type deadlineOperationResult struct {
+	bytes int
+	err   error
+}
+
+// testMutableDeadline exercises the standard pending-I/O contract shared by
+// net.Conn, net.PacketConn, and net.Listener.
+func testMutableDeadline(t *testing.T, set func(time.Time) error, operation func() (int, error)) {
+	t.Helper()
+	checkTimeout := func(result deadlineOperationResult) {
+		t.Helper()
+		if result.bytes != 0 || !errors.Is(result.err, os.ErrDeadlineExceeded) {
+			t.Fatalf("operation = %d, %v, want 0, os.ErrDeadlineExceeded", result.bytes, result.err)
+		}
+		var netErr net.Error
+		if !errors.As(result.err, &netErr) || !netErr.Timeout() {
+			t.Fatalf("operation error = %v, want net.Error with Timeout", result.err)
+		}
+	}
+	start := func() <-chan deadlineOperationResult {
+		done := make(chan deadlineOperationResult, 1)
+		started := make(chan struct{})
+		go func() {
+			close(started)
+			bytes, err := operation()
+			done <- deadlineOperationResult{bytes: bytes, err: err}
+		}()
+		<-started
+		return done
+	}
+	waitUntil := func(deadline time.Time, done <-chan deadlineOperationResult, message string) {
+		t.Helper()
+		wait := time.NewTimer(time.Until(deadline) + 25*time.Millisecond)
+		defer wait.Stop()
+		select {
+		case result := <-done:
+			t.Fatalf("%s: %d, %v", message, result.bytes, result.err)
+		case <-wait.C:
+		}
+	}
+
+	if err := set(time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	done := start()
+	time.Sleep(10 * time.Millisecond)
+	earlier := time.Now().Add(50 * time.Millisecond).Round(0)
+	if err := set(earlier); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case result := <-done:
+		if time.Now().Before(earlier) {
+			t.Fatalf("operation returned before wall-only deadline %v", earlier)
+		}
+		checkTimeout(result)
+	case <-time.After(time.Second):
+		t.Fatal("operation did not observe an earlier deadline")
+	}
+
+	oldDeadline := time.Now().Add(75 * time.Millisecond)
+	if err := set(oldDeadline); err != nil {
+		t.Fatal(err)
+	}
+	done = start()
+	time.Sleep(10 * time.Millisecond)
+	later := time.Now().Add(175 * time.Millisecond)
+	if err := set(later); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(oldDeadline, done, "operation retained the superseded deadline")
+	select {
+	case result := <-done:
+		if time.Now().Before(later) {
+			t.Fatalf("operation returned before extended deadline %v", later)
+		}
+		checkTimeout(result)
+	case <-time.After(time.Second):
+		t.Fatal("operation did not observe an extended deadline")
+	}
+
+	clearedDeadline := time.Now().Add(75 * time.Millisecond)
+	if err := set(clearedDeadline); err != nil {
+		t.Fatal(err)
+	}
+	done = start()
+	time.Sleep(10 * time.Millisecond)
+	if err := set(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(clearedDeadline, done, "operation retained a cleared deadline")
+	if err := set(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case result := <-done:
+		checkTimeout(result)
+	case <-time.After(time.Second):
+		t.Fatal("operation did not observe a deadline after clearing")
+	}
+}
+
+func TestPendingReadDeadlineUpdates(t *testing.T) {
+	local := netip.MustParseAddr("192.0.2.1")
+	remote := netip.MustParseAddr("192.0.2.2")
+	link, stack := newTestStack(t, local, remote)
+	defer stack.Close()
+	link.echoTCP = true
+
+	tcpConnection, err := stack.DialTCP(context.Background(), "tcp", netip.AddrPort{}, netip.AddrPortFrom(remote, 8080))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpConnection.Close()
+	udpConnection, err := stack.ListenUDP(context.Background(), "udp", netip.AddrPortFrom(local, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConnection.Close()
+	ipConnection, err := stack.ListenIP(context.Background(), "ip4:99", local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ipConnection.Close()
+	listener, err := stack.ListenTCP(context.Background(), "tcp", netip.AddrPortFrom(local, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	tests := []struct {
+		name      string
+		set       func(time.Time) error
+		operation func() (int, error)
+	}{
+		{name: "TCP read", set: tcpConnection.SetReadDeadline, operation: func() (int, error) { return tcpConnection.Read(make([]byte, 1)) }},
+		{name: "UDP read", set: udpConnection.SetReadDeadline, operation: func() (int, error) {
+			n, _, readErr := udpConnection.ReadFrom(make([]byte, 1))
+			return n, readErr
+		}},
+		{name: "IP read", set: ipConnection.SetReadDeadline, operation: func() (int, error) {
+			n, _, readErr := ipConnection.ReadFrom(make([]byte, 1))
+			return n, readErr
+		}},
+		{name: "TCP accept", set: listener.SetDeadline, operation: func() (int, error) {
+			_, acceptErr := listener.Accept()
+			return 0, acceptErr
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) { testMutableDeadline(t, test.set, test.operation) })
+	}
+}
+
+// TestExpiredDeadlinePrecedesQueuedIO matches the standard network poller:
+// an expired deadline rejects a new operation without consuming data or an
+// accepted connection that was already ready.
+func TestExpiredDeadlinePrecedesQueuedIO(t *testing.T) {
+	local := netip.MustParseAddr("192.0.2.31")
+	remote := netip.MustParseAddr("192.0.2.32")
+	link, stack := newTestStack(t, local, remote)
+	link.echoTCP = true
+	past := time.Now().Add(-time.Second)
+
+	t.Run("TCP read", func(t *testing.T) {
+		connection, err := stack.DialTCP(context.Background(), "tcp", netip.AddrPort{}, netip.AddrPortFrom(remote, 8031))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer connection.Close()
+		if _, err = connection.Write([]byte("t")); err != nil {
+			t.Fatal(err)
+		}
+		tcpConnection := connection.(*TCPConn)
+		waitFor(t, time.Second, func() bool {
+			tcpConnection.mu.Lock()
+			ready := tcpConnection.readBuffer.size != 0
+			tcpConnection.mu.Unlock()
+			return ready
+		})
+		if err = connection.SetReadDeadline(past); err != nil {
+			t.Fatal(err)
+		}
+		if n, readErr := connection.Read(make([]byte, 1)); n != 0 || !errors.Is(readErr, os.ErrDeadlineExceeded) {
+			t.Fatalf("expired TCP Read = %d, %v", n, readErr)
+		}
+		if err = connection.SetReadDeadline(time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		buffer := make([]byte, 1)
+		if n, readErr := connection.Read(buffer); n != 1 || readErr != nil || buffer[0] != 't' {
+			t.Fatalf("TCP Read after clearing deadline = %d, %q, %v", n, buffer[:n], readErr)
+		}
+	})
+
+	t.Run("UDP read", func(t *testing.T) {
+		packetConnection, err := stack.ListenUDP(context.Background(), "udp", netip.AddrPortFrom(local, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer packetConnection.Close()
+		connection := packetConnection.(*UDPConn)
+		source := netip.AddrPortFrom(remote, 5300)
+		connection.enqueue([]byte("u"), source, local, ipPacketOptions{})
+		if err = connection.SetReadDeadline(past); err != nil {
+			t.Fatal(err)
+		}
+		if n, _, readErr := connection.ReadFrom(make([]byte, 1)); n != 0 || !errors.Is(readErr, os.ErrDeadlineExceeded) {
+			t.Fatalf("expired UDP ReadFrom = %d, %v", n, readErr)
+		}
+		if err = connection.SetReadDeadline(time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		buffer := make([]byte, 1)
+		n, address, readErr := connection.ReadFrom(buffer)
+		if n != 1 || readErr != nil || buffer[0] != 'u' || address.(*net.UDPAddr).AddrPort() != source {
+			t.Fatalf("UDP ReadFrom after clearing deadline = %d, %q, %v, %v", n, buffer[:n], address, readErr)
+		}
+	})
+
+	t.Run("IP read", func(t *testing.T) {
+		connection, err := stack.ListenIP(context.Background(), "ip4:99", local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer connection.Close()
+		connection.enqueuePacket(ipPacket{payload: []byte("i"), source: remote, target: local}, ipPacketOptions{})
+		if err = connection.SetReadDeadline(past); err != nil {
+			t.Fatal(err)
+		}
+		if n, _, readErr := connection.ReadFrom(make([]byte, 1)); n != 0 || !errors.Is(readErr, os.ErrDeadlineExceeded) {
+			t.Fatalf("expired IP ReadFrom = %d, %v", n, readErr)
+		}
+		if err = connection.SetReadDeadline(time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		buffer := make([]byte, 1)
+		n, address, readErr := connection.ReadFrom(buffer)
+		if n != 1 || readErr != nil || buffer[0] != 'i' || address.(*net.IPAddr).String() != remote.String() {
+			t.Fatalf("IP ReadFrom after clearing deadline = %d, %q, %v, %v", n, buffer[:n], address, readErr)
+		}
+	})
+
+	t.Run("TCP accept", func(t *testing.T) {
+		listener, err := stack.ListenTCP(context.Background(), "tcp", netip.AddrPortFrom(local, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		client, err := stack.DialTCP(context.Background(), "tcp", netip.AddrPort{}, listener.local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		waitFor(t, time.Second, func() bool { return listener.Info().AcceptQueueConnections == 1 })
+		if err = listener.SetDeadline(past); err != nil {
+			t.Fatal(err)
+		}
+		if connection, acceptErr := listener.Accept(); connection != nil || !errors.Is(acceptErr, os.ErrDeadlineExceeded) {
+			t.Fatalf("expired TCP Accept = %v, %v", connection, acceptErr)
+		}
+		if err = listener.SetDeadline(time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		server, err := listener.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = server.Close()
+	})
+}
+
+func TestPendingDatagramWriteDeadlineUpdates(t *testing.T) {
+	local := netip.MustParseAddr("192.0.2.1")
+	remote := netip.MustParseAddr("192.0.2.2")
+	stack, err := New(Config{LocalAddresses: []netip.Prefix{netip.PrefixFrom(local, 32)}, MTU: 1400})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stack.Close()
+	if err = stack.Start(); err != nil {
+		t.Fatal(err)
+	}
+	udpConnection, err := stack.ListenUDP(context.Background(), "udp", netip.AddrPortFrom(local, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConnection.Close()
+	ipConnection, err := stack.ListenIP(context.Background(), "ip4:99", local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ipConnection.Close()
+	fillTestPacketQueue(t, &stack.outbound, []byte{0})
+
+	t.Run("UDP write", func(t *testing.T) {
+		testMutableDeadline(t, udpConnection.SetWriteDeadline, func() (int, error) {
+			return udpConnection.WriteTo([]byte("query"), net.UDPAddrFromAddrPort(netip.AddrPortFrom(remote, 53)))
+		})
+	})
+	t.Run("IP write", func(t *testing.T) {
+		testMutableDeadline(t, ipConnection.SetWriteDeadline, func() (int, error) {
+			return ipConnection.WriteTo([]byte("query"), ipNetAddr(remote))
+		})
+	})
+}
+
+func TestDatagramCloseWakesBlockedWrite(t *testing.T) {
+	local := netip.MustParseAddr("192.0.2.41")
+	remote := netip.MustParseAddr("192.0.2.42")
+
+	t.Run("UDP", func(t *testing.T) {
+		stack, err := New(Config{LocalAddresses: []netip.Prefix{netip.PrefixFrom(local, 32)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stack.Close()
+		if err = stack.Start(); err != nil {
+			t.Fatal(err)
+		}
+		packetConnection, err := stack.ListenUDP(context.Background(), "udp", netip.AddrPortFrom(local, 0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		connection := packetConnection.(*UDPConn)
+		fillTestPacketQueue(t, &stack.outbound, []byte{0})
+		done := make(chan error, 1)
+		started := make(chan struct{})
+		go func() {
+			close(started)
+			_, writeErr := connection.WriteTo([]byte("query"), net.UDPAddrFromAddrPort(netip.AddrPortFrom(remote, 53)))
+			done <- writeErr
+		}()
+		<-started
+		select {
+		case writeErr := <-done:
+			t.Fatalf("UDP WriteTo did not block on the full queue: %v", writeErr)
+		case <-time.After(20 * time.Millisecond):
+		}
+		if err = connection.Close(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case writeErr := <-done:
+			if !errors.Is(writeErr, net.ErrClosed) {
+				t.Fatalf("UDP WriteTo after Close = %v", writeErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("UDP Close did not wake blocked WriteTo")
+		}
+	})
+
+	t.Run("IP", func(t *testing.T) {
+		stack, err := New(Config{LocalAddresses: []netip.Prefix{netip.PrefixFrom(local, 32)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stack.Close()
+		if err = stack.Start(); err != nil {
+			t.Fatal(err)
+		}
+		connection, err := stack.ListenIP(context.Background(), "ip4:99", local)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fillTestPacketQueue(t, &stack.outbound, []byte{0})
+		done := make(chan error, 1)
+		started := make(chan struct{})
+		go func() {
+			close(started)
+			_, writeErr := connection.WriteTo([]byte("query"), ipNetAddr(remote))
+			done <- writeErr
+		}()
+		<-started
+		select {
+		case writeErr := <-done:
+			t.Fatalf("IP WriteTo did not block on the full queue: %v", writeErr)
+		case <-time.After(20 * time.Millisecond):
+		}
+		if err = connection.Close(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case writeErr := <-done:
+			if !errors.Is(writeErr, net.ErrClosed) {
+				t.Fatalf("IP WriteTo after Close = %v", writeErr)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("IP Close did not wake blocked WriteTo")
+		}
+	})
+}
+
+func TestPendingTCPWriteDeadlineUpdates(t *testing.T) {
+	link, stack := newTestStack(t, netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2"))
+	defer stack.Close()
+	link.echoTCP = true
+	link.dropTCPData = 1000
+	connection, err := stack.DialTCP(context.Background(), "tcp", netip.AddrPort{}, netip.AddrPortFrom(link.remote, 8086))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer connection.Close()
+
+	oldDeadline := time.Now().Add(100 * time.Millisecond)
+	if err = connection.SetWriteDeadline(oldDeadline); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan deadlineOperationResult, 1)
+	go func() {
+		bytes, writeErr := connection.Write(make([]byte, tcpSendCapacity+1))
+		done <- deadlineOperationResult{bytes: bytes, err: writeErr}
+	}()
+	time.Sleep(10 * time.Millisecond)
+	later := time.Now().Add(200 * time.Millisecond)
+	if err = connection.SetWriteDeadline(later); err != nil {
+		t.Fatal(err)
+	}
+	wait := time.NewTimer(time.Until(oldDeadline) + 25*time.Millisecond)
+	select {
+	case result := <-done:
+		wait.Stop()
+		t.Fatalf("TCP Write retained the superseded deadline: %d, %v", result.bytes, result.err)
+	case <-wait.C:
+	}
+	if err = connection.SetWriteDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+	wait = time.NewTimer(time.Until(later) + 25*time.Millisecond)
+	select {
+	case result := <-done:
+		wait.Stop()
+		t.Fatalf("TCP Write retained the cleared deadline: %d, %v", result.bytes, result.err)
+	case <-wait.C:
+	}
+	finalDeadline := time.Now().Add(50 * time.Millisecond).Round(0)
+	if err = connection.SetWriteDeadline(finalDeadline); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case result := <-done:
+		if result.bytes != tcpSendCapacity || !errors.Is(result.err, os.ErrDeadlineExceeded) {
+			t.Fatalf("TCP Write = %d, %v, want %d, os.ErrDeadlineExceeded", result.bytes, result.err, tcpSendCapacity)
+		}
+		checkNetOpError(t, result.err, "write", "tcp")
+	case <-time.After(time.Second):
+		t.Fatal("TCP Write did not observe the final deadline")
+	}
+}
+
+// TestSocketReadDeadlineErrors verifies that TCP and UDP expose net.OpError
+// while preserving the standard deadline sentinel through errors.Is.
+func TestSocketReadDeadlineErrors(t *testing.T) {
+	link, stack := newTestStack(t, netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2"))
+	defer stack.Close()
+	link.echoTCP = true
+	tcpConnection, err := stack.DialTCP(context.Background(), "tcp", netip.AddrPort{}, netip.AddrPortFrom(link.remote, 8080))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpConnection.Close()
+	if err = tcpConnection.SetReadDeadline(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = tcpConnection.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("TCP Read error = %v, want os.ErrDeadlineExceeded", err)
+	} else {
+		checkNetOpError(t, err, "read", "tcp")
+	}
+	udpConnection, err := stack.ListenUDP(context.Background(), `udp`, wildcardUDP(link.remote))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpConnection.Close()
+	if err = udpConnection.SetReadDeadline(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = udpConnection.ReadFrom(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("UDP ReadFrom error = %v, want os.ErrDeadlineExceeded", err)
+	} else {
+		checkNetOpError(t, err, "read", "udp")
+	}
+}
+
+func TestAutomaticPortRangeFallback(t *testing.T) {
+	cursor := automaticPortCursor{}
+	port, err := allocateAutomaticPort(&cursor, func(uint16) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port != dynamicPortFirst {
+		t.Fatalf("first automatic port = %d, want IANA dynamic port %d", port, dynamicPortFirst)
+	}
+
+	cursor = automaticPortCursor{}
+	port, err = allocateAutomaticPort(&cursor, func(port uint16) bool {
+		return port < dynamicPortFirst
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port != fallbackPortFirst {
+		t.Fatalf("fallback automatic port = %d, want %d", port, fallbackPortFirst)
+	}
+	if port < 1024 {
+		t.Fatalf("automatic allocation selected privileged port %d", port)
+	}
+
+	probes := 0
+	if _, err = allocateAutomaticPort(&cursor, func(uint16) bool {
+		probes++
+		return false
+	}); !errors.Is(err, ErrNoPorts) {
+		t.Fatalf("exhausted automatic range = %v, want ErrNoPorts", err)
+	}
+	if want := dynamicPortCount + fallbackPortCount; probes != want {
+		t.Fatalf("automatic allocation probed %d ports, want %d", probes, want)
+	}
+}
+
+func TestAutomaticPortCursorUsesKeyedFullPeriodSteps(t *testing.T) {
+	first := automaticPortCursor{secret: [16]byte{1}}
+	second := automaticPortCursor{secret: [16]byte{2}}
+	firstPort, err := allocateAutomaticPort(&first, func(uint16) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondPort, err := allocateAutomaticPort(&second, func(uint16) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if firstPort != dynamicPortFirst || secondPort != dynamicPortFirst {
+		t.Fatalf("initial automatic ports = %d, %d", firstPort, secondPort)
+	}
+	if first.dynamic == 1 || second.dynamic == 1 {
+		t.Fatal("automatic port cursor retained a sequential increment")
+	}
+	if first.dynamic == second.dynamic {
+		t.Fatal("automatic port cursors with different keys selected the same increment")
+	}
+
+	seen := make(map[uint16]struct{}, dynamicPortCount)
+	cursor := automaticPortCursor{secret: [16]byte{3}}
+	offsets := [2]uint32{12345, 6789}
+	for index := uint32(0); index < dynamicPortCount; index++ {
+		port, allocateErr := allocateAutomaticPortWithOffsets(&cursor, offsets, func(uint16) bool { return true })
+		if allocateErr != nil {
+			t.Fatal(allocateErr)
+		}
+		if _, exists := seen[port]; exists {
+			t.Fatalf("automatic port %d repeated after %d allocations", port, index)
+		}
+		seen[port] = struct{}{}
+	}
+}
+
+func TestAutomaticTCPPortOffsetsSeparateDestinations(t *testing.T) {
+	secret := [16]byte{4}
+	local := netip.MustParseAddr("192.0.2.1")
+	first := automaticTCPPortOffsets(secret, local, netip.MustParseAddrPort("198.51.100.1:443"))
+	second := automaticTCPPortOffsets(secret, local, netip.MustParseAddrPort("198.51.100.2:443"))
+	if first == second {
+		t.Fatal("different TCP destinations received the same automatic-port offsets")
+	}
+}
+
+func TestListenAddressesOverlap(t *testing.T) {
+	any4 := netip.IPv4Unspecified()
+	any6 := netip.IPv6Unspecified()
+	first4 := netip.MustParseAddr("192.0.2.1")
+	second4 := netip.MustParseAddr("192.0.2.2")
+	first6 := netip.MustParseAddr("2001:db8::1")
+	second6 := netip.MustParseAddr("2001:db8::2")
+	for _, test := range []struct {
+		name                string
+		left, right         netip.Addr
+		leftDual, rightDual bool
+		want                bool
+	}{
+		{name: "same IPv4", left: first4, right: first4, want: true},
+		{name: "different IPv4", left: first4, right: second4},
+		{name: "IPv4 wildcard", left: any4, right: first4, want: true},
+		{name: "IPv4 wildcard and IPv6", left: any4, right: first6},
+		{name: "same IPv6", left: first6, right: first6, want: true},
+		{name: "different IPv6", left: first6, right: second6},
+		{name: "IPv6 wildcard", left: any6, right: first6, want: true},
+		{name: "IPv6-only wildcard and IPv4", left: any6, right: first4},
+		{name: "dual wildcard and IPv4", left: any6, leftDual: true, right: first4, want: true},
+		{name: "dual wildcard and IPv6", left: any6, leftDual: true, right: first6, want: true},
+		{name: "dual and IPv4 wildcards", left: any6, leftDual: true, right: any4, want: true},
+		{name: "two dual wildcards", left: any6, leftDual: true, right: any6, rightDual: true, want: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if overlap := listenAddressesOverlap(test.left, test.leftDual, test.right, test.rightDual); overlap != test.want {
+				t.Fatalf("listenAddressesOverlap = %t, want %t", overlap, test.want)
+			}
+			if overlap := listenAddressesOverlap(test.right, test.rightDual, test.left, test.leftDual); overlap != test.want {
+				t.Fatalf("reversed listenAddressesOverlap = %t, want %t", overlap, test.want)
+			}
+		})
+	}
+}
+
+func TestRecentDestinationCacheEvictionAndExpiry(t *testing.T) {
+	now := time.Unix(1000, 0)
+	cache := make(recentDestinationCache[int])
+	cache.remember(0, now.Add(-time.Second))
+	for destination := 1; destination < recentDestinationMaximum; destination++ {
+		cache.remember(destination, now)
+	}
+	cache.remember(recentDestinationMaximum, now)
+	if len(cache) != recentDestinationMaximum || cache.contains(0, now) || !cache.contains(recentDestinationMaximum, now) {
+		t.Fatalf("oldest-entry eviction = size %d oldest %t newest %t", len(cache), cache.contains(0, now), cache.contains(recentDestinationMaximum, now))
+	}
+	cache[1] = now.Add(-recentDestinationLifetime)
+	cache.remember(recentDestinationMaximum+1, now)
+	if len(cache) != recentDestinationMaximum || cache.contains(1, now) || !cache.contains(recentDestinationMaximum+1, now) {
+		t.Fatalf("expired-entry eviction = size %d expired %t newest %t", len(cache), cache.contains(1, now), cache.contains(recentDestinationMaximum+1, now))
+	}
+	cache.remember(2, now.Add(time.Second))
+	if updated := cache[2]; updated != now.Add(time.Second) || len(cache) != recentDestinationMaximum {
+		t.Fatalf("existing-entry update = %v, size %d", updated, len(cache))
+	}
+	cache[3] = now.Add(-recentDestinationLifetime)
+	if cache.contains(3, now) {
+		t.Fatal("expired destination remained present")
+	}
+	if _, exists := cache[3]; exists {
+		t.Fatal("contains retained expired destination")
+	}
+}
+
+func testOutputUDPPacket(source, target netip.Addr, sourcePort, targetPort uint16, size int) []byte {
+	if size < udpHeaderSize {
+		size = udpHeaderSize
+	}
+	payload := make([]byte, size)
+	binary.BigEndian.PutUint16(payload[0:2], sourcePort)
+	binary.BigEndian.PutUint16(payload[2:4], targetPort)
+	return buildIPPacket(source, target, ProtocolUDP, payload, 0, true)
+}
+
+func enqueueTestOutputPacket(t *testing.T, queue *packetQueue, packet []byte) {
+	t.Helper()
+	slot, ok := queue.tryReserve()
+	if !ok {
+		t.Fatal("output queue has no free slot")
+	}
+	_ = queue.enqueueReservedPacket(slot, packet, false)
+}
+
+func TestFairPacketQueueRotatesAfterInitialByteCredit(t *testing.T) {
+	source := netip.MustParseAddr("192.0.2.1")
+	target := netip.MustParseAddr("198.51.100.1")
+	first := testOutputUDPPacket(source, target, 10000, 53, 80)
+	second := testOutputUDPPacket(source, target, 10001, 53, 80)
+	var queue packetQueue
+	queue.initFair(16, time.Now(), len(first), [16]byte{1})
+	for index := 0; index < 12; index++ {
+		enqueueTestOutputPacket(t, &queue, first)
+	}
+	enqueueTestOutputPacket(t, &queue, second)
+	for index := 0; index < 10; index++ {
+		entry, ok := queue.tryDequeue()
+		if !ok {
+			t.Fatalf("packet %d was not schedulable", index)
+		}
+		if got := binary.BigEndian.Uint16(entry.packet[20:22]); got != 10000 {
+			t.Fatalf("packet %d source port = %d, want first flow", index, got)
+		}
+		queue.release(entry)
+	}
+	entry, ok := queue.tryDequeue()
+	if !ok {
+		t.Fatal("second flow was not scheduled after the initial quantum")
+	}
+	if got := binary.BigEndian.Uint16(entry.packet[20:22]); got != 10001 {
+		t.Fatalf("packet after initial quantum source port = %d, want second flow", got)
+	}
+	queue.release(entry)
+}
+
+func TestFairPacketQueueUsesByteCredit(t *testing.T) {
+	source := netip.MustParseAddr("192.0.2.2")
+	target := netip.MustParseAddr("198.51.100.2")
+	large := testOutputUDPPacket(source, target, 11000, 53, 1400)
+	small := testOutputUDPPacket(source, target, 11001, 53, 200)
+	var queue packetQueue
+	queue.initFair(128, time.Now(), 1500, [16]byte{2})
+	for index := 0; index < 64; index++ {
+		enqueueTestOutputPacket(t, &queue, large)
+		enqueueTestOutputPacket(t, &queue, small)
+	}
+	bytesByPort := map[uint16]int{}
+	// Both flows receive the same initial 10-MTU byte allowance. The small
+	// flow needs more packets to consume it, so compare after that allowance
+	// rather than after an equal packet count.
+	for index := 0; index < 75; index++ {
+		entry, ok := queue.tryDequeue()
+		if !ok {
+			t.Fatalf("packet %d was not schedulable", index)
+		}
+		bytesByPort[binary.BigEndian.Uint16(entry.packet[20:22])] += len(entry.packet)
+		queue.release(entry)
+	}
+	difference := bytesByPort[11000] - bytesByPort[11001]
+	if difference < 0 {
+		difference = -difference
+	}
+	if difference > 2*1500 {
+		t.Fatalf("byte-fair service differs by %d bytes: %v", difference, bytesByPort)
+	}
+}
+
+func TestStackReadFairQueueBoundsLateUDPFlowService(t *testing.T) {
+	const (
+		mtu              = 1400
+		bulkFlows        = 4
+		packetsPerFlow   = 48
+		initialBurstMTUs = 10
+	)
+	source := netip.MustParseAddr("192.0.2.7")
+	target := netip.MustParseAddr("198.51.100.7")
+	bulkPayload := make([]byte, mtu-20)
+	bulkPacket := buildIPPacket(source, target, ProtocolTCP, bulkPayload, 0, true)
+	latencyPacket := testOutputUDPPacket(source, target, 16000, 53, 64)
+
+	for _, test := range []struct {
+		name             string
+		fair             bool
+		wantInFirstBatch bool
+	}{{name: "fifo"}, {name: "drr", fair: true, wantInFirstBatch: true}} {
+		t.Run(test.name, func(t *testing.T) {
+			stack, err := New(Config{
+				LocalAddresses: []netip.Prefix{netip.PrefixFrom(source, 32)},
+				MTU:            mtu,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !test.fair {
+				stack.outbound.initFIFO(outboundPacketQueue, stack.timestampEpoch)
+			}
+			if err = stack.Start(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = stack.Close() })
+
+			// Four bulk flows consume at most 40 packets of initial DRR credit
+			// before the late flow is served. FIFO leaves it behind all 192.
+			for flow := 0; flow < bulkFlows; flow++ {
+				for packet := 0; packet < packetsPerFlow; packet++ {
+					slot, ok := stack.outbound.tryReserve()
+					if !ok {
+						t.Fatal("output queue has no free slot")
+					}
+					if _, published := stack.outbound.enqueueReservedTCP(slot, bulkPacket, false, uint64(flow+1), false); !published {
+						t.Fatal("failed to publish TCP test packet")
+					}
+				}
+			}
+			enqueueTestOutputPacket(t, &stack.outbound, latencyPacket)
+
+			buffers := make([][]byte, deviceBatchSize)
+			for index := range buffers {
+				buffers[index] = make([]byte, mtu)
+			}
+			sizes := make([]int, len(buffers))
+			count, err := stack.Read(buffers, sizes, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if count != deviceBatchSize {
+				t.Fatalf("first Read batch contains %d packets, want %d", count, deviceBatchSize)
+			}
+			latencyRank := -1
+			for index := 0; index < count; index++ {
+				if bytes.Equal(buffers[index][:sizes[index]], latencyPacket) {
+					latencyRank = index
+					break
+				}
+			}
+			if got := latencyRank >= 0; got != test.wantInFirstBatch {
+				t.Fatalf("late UDP flow present in first Read batch = %t at rank %d, want %t", got, latencyRank, test.wantInFirstBatch)
+			}
+			if test.fair && latencyRank > bulkFlows*initialBurstMTUs {
+				t.Fatalf("late UDP flow service rank = %d, want <= %d", latencyRank, bulkFlows*initialBurstMTUs)
+			}
+		})
+	}
+}
+
+func TestOutputPacketFlowHashSeparatesTransportTuples(t *testing.T) {
+	secret := [16]byte{3}
+	for _, addresses := range [][2]netip.Addr{
+		{netip.MustParseAddr("192.0.2.3"), netip.MustParseAddr("198.51.100.3")},
+		{netip.MustParseAddr("2001:db8::3"), netip.MustParseAddr("2001:db8:1::3")},
+	} {
+		first := testOutputUDPPacket(addresses[0], addresses[1], 12000, 53, 64)
+		second := testOutputUDPPacket(addresses[0], addresses[1], 12001, 53, 64)
+		if firstHash, secondHash := outputPacketFlowHash(secret, first), outputPacketFlowHash(secret, second); firstHash == secondHash {
+			t.Fatalf("%s flow hashes collide: %x", addresses[0], firstHash)
+		}
+		if got, want := outputPacketFlowHash(secret, first), outputPacketFlowHash(secret, append([]byte(nil), first...)); got != want {
+			t.Fatalf("%s stable flow hash = %x, want %x", addresses[0], got, want)
+		}
+		longer := testOutputUDPPacket(addresses[0], addresses[1], 12000, 53, 1400)
+		if got, want := outputPacketFlowHash(secret, longer), outputPacketFlowHash(secret, first); got != want {
+			t.Fatalf("%s differently sized packets hash to %x and %x", addresses[0], got, want)
+		}
+	}
+}
+
+func TestOutputPacketFlowHashKeepsIPv6FragmentsTogether(t *testing.T) {
+	source := netip.MustParseAddr("2001:db8::4")
+	target := netip.MustParseAddr("2001:db8:1::4")
+	secret := [16]byte{4}
+	fragments := buildIPv6FragmentsWithOptions(source, target, ProtocolUDP, make([]byte, 3000), 1280, 0x12345678, ipPacketOptions{})
+	if len(fragments) < 2 {
+		t.Fatal("test datagram was not fragmented")
+	}
+	want := outputPacketFlowHash(secret, fragments[0])
+	for index, fragment := range fragments[1:] {
+		if got := outputPacketFlowHash(secret, fragment); got != want {
+			t.Fatalf("fragment %d hash = %x, want %x", index+1, got, want)
+		}
+	}
+	other := buildIPv6FragmentsWithOptions(source, target, ProtocolUDP, make([]byte, 3000), 1280, 0x12345679, ipPacketOptions{})
+	if got := outputPacketFlowHash(secret, other[0]); got == want {
+		t.Fatalf("different fragment identifications share hash %x", got)
+	}
+}
+
+func TestOutputPacketFlowHashKeepsICMPEchoSequenceTogether(t *testing.T) {
+	secret := [16]byte{5}
+	for _, addresses := range [][2]netip.Addr{
+		{netip.MustParseAddr("192.0.2.5"), netip.MustParseAddr("198.51.100.5")},
+		{netip.MustParseAddr("2001:db8::5"), netip.MustParseAddr("2001:db8:1::5")},
+	} {
+		protocol, echoType := byte(ProtocolICMPv4), byte(8)
+		if addresses[0].Is6() {
+			protocol, echoType = ProtocolICMPv6, 128
+		}
+		makeEcho := func(identifier, sequence uint16) []byte {
+			message := make([]byte, 12)
+			message[0] = echoType
+			binary.BigEndian.PutUint16(message[4:6], identifier)
+			binary.BigEndian.PutUint16(message[6:8], sequence)
+			if protocol == ProtocolICMPv4 {
+				binary.BigEndian.PutUint16(message[2:4], checksum(message))
+			} else {
+				binary.BigEndian.PutUint16(message[2:4], transportChecksum(addresses[0], addresses[1], protocol, message))
+			}
+			return buildIPPacketWithOptions(addresses[0], addresses[1], protocol, message, 0, true, ipPacketOptions{hopLimit: 64})
+		}
+		first := makeEcho(0x1234, 1)
+		second := makeEcho(0x1234, 2)
+		if got, want := outputPacketFlowHash(secret, second), outputPacketFlowHash(secret, first); got != want {
+			t.Fatalf("%s echo sequences hash to %x and %x", addresses[0], want, got)
+		}
+		other := makeEcho(0x1235, 1)
+		if got, want := outputPacketFlowHash(secret, other), outputPacketFlowHash(secret, first); got == want {
+			t.Fatalf("%s echo identifiers share hash %x", addresses[0], got)
+		}
+	}
+}
+
+func TestFairPacketQueueReusesBoundedFlowStorage(t *testing.T) {
+	source := netip.MustParseAddr("192.0.2.4")
+	target := netip.MustParseAddr("198.51.100.4")
+	var queue packetQueue
+	queue.initFair(4, time.Now(), 1500, [16]byte{4})
+	for round := 0; round < 128; round++ {
+		packet := testOutputUDPPacket(source, target, uint16(13000+round), 53, 64)
+		enqueueTestOutputPacket(t, &queue, packet)
+		entry, ok := queue.tryDequeue()
+		if !ok {
+			t.Fatalf("round %d packet was not schedulable", round)
+		}
+		queue.release(entry)
+	}
+	if got := len(queue.scheduler.store); got != 4 {
+		t.Fatalf("flow storage grew to %d, want 4", got)
+	}
+	if got := len(queue.scheduler.flows); got > 4 {
+		t.Fatalf("retained flow map grew to %d, want <= 4", got)
+	}
+}
+
+func TestFairPacketQueueWakesConcurrentSinglePacketReaders(t *testing.T) {
+	source := netip.MustParseAddr("192.0.2.6")
+	target := netip.MustParseAddr("198.51.100.6")
+	var queue packetQueue
+	queue.initFair(4, time.Now(), 1500, [16]byte{6})
+	packet := testOutputUDPPacket(source, target, 15000, 53, 64)
+	closed := make(chan struct{})
+	started := make(chan struct{}, 2)
+	results := make(chan bool, 2)
+	for index := 0; index < 2; index++ {
+		go func() {
+			started <- struct{}{}
+			entry, ok := queue.dequeue(closed)
+			if ok {
+				queue.release(entry)
+			}
+			results <- ok
+		}()
+	}
+	<-started
+	<-started
+	time.Sleep(10 * time.Millisecond)
+	for index := 0; index < 2; index++ {
+		enqueueTestOutputPacket(t, &queue, packet)
+	}
+	for index := 0; index < 2; index++ {
+		select {
+		case ok := <-results:
+			if !ok {
+				t.Fatalf("single-packet reader %d was closed", index)
+			}
+		case <-time.After(time.Second):
+			close(closed)
+			t.Fatalf("single-packet reader %d was not woken", index)
+		}
+	}
+}
+
+func BenchmarkPacketQueueScheduling(b *testing.B) {
+	source := netip.MustParseAddr("192.0.2.5")
+	target := netip.MustParseAddr("198.51.100.5")
+	packet := testOutputUDPPacket(source, target, 14000, 443, 1400)
+	const capacity = 256
+	for _, benchmark := range []struct {
+		name  string
+		fair  bool
+		flows int
+	}{
+		{name: "fifo", flows: 1},
+		{name: "drr-single", fair: true, flows: 1},
+		{name: "drr-64", fair: true, flows: 64},
+	} {
+		b.Run(benchmark.name, func(b *testing.B) {
+			var queue packetQueue
+			if benchmark.fair {
+				queue.initFair(capacity, time.Now(), 1500, [16]byte{5})
+			} else {
+				queue.initFIFO(capacity, time.Now())
+			}
+			flowIDs := make([]uint64, benchmark.flows)
+			for index := range flowIDs {
+				flowIDs[index] = uint64(index + 1)
+			}
+			b.SetBytes(int64(capacity * len(packet)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for iteration := 0; iteration < b.N; iteration++ {
+				for index := 0; index < capacity; index++ {
+					slot, ok := queue.tryReserve()
+					if !ok {
+						b.Fatal("output queue unexpectedly full")
+					}
+					_, _ = queue.enqueueReservedTCP(slot, packet, false, flowIDs[index%len(flowIDs)], false)
+				}
+				for index := 0; index < capacity; index++ {
+					entry, ok := queue.tryDequeue()
+					if !ok {
+						b.Fatal("output queue unexpectedly empty")
+					}
+					queue.release(entry)
+				}
+			}
+		})
+	}
+}
