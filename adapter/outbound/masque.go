@@ -111,6 +111,9 @@ func NewMasque(option MasqueOption) (*Masque, error) {
 	if option.HandshakeTimeout < 0 {
 		return nil, errors.New("masque handshake timeout must be non-negative")
 	}
+	if option.IPStack.Mode == "" || option.IPStack.Mode == ipStackAuto {
+		option.IPStack.Mode = ipStackMips
+	}
 	option.IPStack.normalize()
 	if err := option.IPStack.validate(); err != nil {
 		return nil, err
