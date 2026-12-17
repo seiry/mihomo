@@ -1,0 +1,1 @@
+rtt=30ms orig run=1 mbps=77.7 ms/MB=34.21 sys/MB=11.81 rx_cpu=1 cli=0.33 srv=0.77 retrans=273 tuntx=0 h3_stream=None quic_rcv=None conn_pkt=None mip_tcp_q=None mip_out_q=None udp_out/MB=0 ack_only=0 dg_only=0 ack_dg=0 other=0 sq_backlog=- mip_out/MB=0 segs/batch=- flush_more=0 deferred=0 gro=- srv:dg_drop_nofit=0 lost_declared=0 

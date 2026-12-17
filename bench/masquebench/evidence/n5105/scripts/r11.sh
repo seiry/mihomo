@@ -1,0 +1,7 @@
+#!/bin/zsh
+cd /Users/seiry/.claude/jobs/1d3b6ab7/tmp/n5105
+E=QUIC_GO_ACK_PIGGYBACK=1,QUIC_GO_ACK_THRESHOLD=16,MIPSTACK_ACK_BATCH=4,MIPSTACK_OWNED=1,MIPSTACK_QUIET_READ=1${E14:+,QUIC_GO_INLINE_SEND=1}
+CLIENT_ARGS=-verify ./round.sh r11v "r11@$E,MASQUE_FUSED=1" '30 100' 1 2>&1 | cut -c1-260 | tee r11v.txt
+./round.sh r11 "r11@$E r11@$E,MASQUE_FUSED=1 r11@$E,MASQUE_FUSED=1,QUIC_GO_DGRAM_RCV_QUEUE=1024" '30' 4 2>&1 | tee -a r11-30.txt
+./round.sh r11 "r11@$E r11@$E,MASQUE_FUSED=1,QUIC_GO_DGRAM_RCV_QUEUE=1024" '100' 2 2>&1 | tee -a r11-100.txt
+echo DONE

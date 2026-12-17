@@ -1,0 +1,22 @@
+diff --git a/stack.go b/stack.go
+index 40e0799..d6b2d56 100644
+--- a/stack.go
++++ b/stack.go
+@@ -2525,6 +2525,9 @@ func (q *packetQueue) discard() {
+ }
+ 
+ // New constructs an inactive-socket stack.
++// LastStack exposes the newest stack's Stats to the benchmark, not for upstream.
++var LastStack atomic.Pointer[Stack]
++
+ func New(config Config) (*Stack, error) {
+ 	state, err := buildNetworkState(config)
+ 	if err != nil {
+@@ -2570,6 +2573,7 @@ func New(config Config) (*Stack, error) {
+ 	stack.ipv4ID.Store(ipv4ID)
+ 	stack.ipv6FragmentID.Store(ipv6FragmentID)
+ 	stack.network.Store(state)
++	LastStack.Store(stack)
+ 	return stack, nil
+ }
+ 
